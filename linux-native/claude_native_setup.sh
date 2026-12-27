@@ -2,13 +2,12 @@
 set -euo pipefail
 
 # Installs the native Claude Code release plus a wrapper with a per-process
-# network kill switch. Claude can only reach loopback; a local CONNECT bridge
-# forwards HTTPS through the SOCKS5 endpoint, using SOCKS5 remote DNS
-# resolution. Everything this script downloads goes through that same proxy.
+# network kill switch. Claude can reach loopback and its private LAN.
+# A local CONNECT bridge forwards internet HTTPS through SOCKS5 with remote
+# DNS resolution. Everything this script downloads goes through that proxy.
 #
-# Launching Claude needs sudo: the kernel only applies the IP filter when the
-# system manager installs it, and the wrapper proves the filter is live before
-# it hands over.
+# The system manager installs the IP filter. A regular user starts the
+# helper through sudo, and root starts it directly.
 
 SOCKS_HOST="${CLAUDE_SOCKS_HOST:-127.0.0.1}"
 SOCKS_PORT="${CLAUDE_SOCKS_PORT:-10808}"
@@ -68,26 +67,31 @@ if [[ -z "$(find_native_claude)" ]]; then
 fi
 
 # --- network-jail helper -----------------------------------------------------
-# Launching the jail goes through sudo, and a password prompt on every start
-# would break scripted runs outright. A fixed helper is installed once, with a
-# sudoers rule scoped to exactly that file. The helper pins the jail
-# parameters and hands the process straight back to the invoking user, so the
-# rule grants nothing beyond starting something inside the jail: everything
-# before "--" must be a --setenv assignment, everything after it is the
-# command, and the uid always comes from whoever called sudo.
+# Regular users get a sudoers rule scoped to the helper. The helper uses the
+# caller's UID and GID from sudo, or UID and GID 0 when invoked as root.
 JAIL_HELPER=/usr/local/bin/claude-jail
 SUDOERS_FILE=/etc/sudoers.d/claude-jail
 
-echo "Installing $JAIL_HELPER (may ask for your sudo password once)..."
-sudo tee "$JAIL_HELPER" >/dev/null <<'JAIL'
+admin=()
+if (( EUID != 0 )); then
+    admin=(sudo)
+fi
+
+echo "Installing $JAIL_HELPER..."
+"${admin[@]}" tee "$JAIL_HELPER" >/dev/null <<'JAIL'
 #!/bin/bash
 set -euo pipefail
 
-# Only meaningful through the sudoers rule; SUDO_UID/GID identify the caller.
-[[ -n "${SUDO_UID:-}" && "$SUDO_UID" != "0" ]] || {
-    echo "claude-jail: must be invoked through sudo by a regular user" >&2
+if (( EUID != 0 )); then
+    echo "claude-jail: requires root or the sudoers rule installed by setup" >&2
     exit 1
-}
+fi
+run_uid=${SUDO_UID-0}
+run_gid=${SUDO_GID-0}
+if [[ ! $run_uid =~ ^[0-9]+$ || ! $run_gid =~ ^[0-9]+$ ]]; then
+    echo "claude-jail: invalid caller UID or GID" >&2
+    exit 1
+fi
 
 # Everything before "--" must be an environment assignment for the caller's
 # own process; anything else here would be an option for systemd-run itself.
@@ -98,23 +102,89 @@ while [[ $# -gt 0 && "$1" == --setenv=* ]]; do
 done
 [[ "${1:-}" == "--" ]] && shift
 
+# Look up the route without sending a packet. Use its selected source address
+# to get the prefix, so other interfaces and secondary IPs stay out of the rule.
+lan_subnet=$(/usr/bin/python3 -I - "$run_uid" <<'PYTHON'
+import ipaddress
+import json
+import shutil
+import subprocess
+import sys
+
+PRIVATE_NETWORKS = tuple(
+    ipaddress.IPv4Network(prefix)
+    for prefix in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+
+
+def detect_lan():
+    ip = shutil.which("ip", path="/usr/sbin:/usr/bin:/sbin:/bin")
+    if ip is None:
+        return None
+
+    def query(*args):
+        return json.loads(subprocess.check_output([ip, "-j", "-4", *args],
+                                                  stderr=subprocess.DEVNULL))
+
+    try:
+        routes = query("route", "get", "1.1.1.1", "uid", sys.argv[1])
+        if not routes:
+            return None
+        route = routes[0]
+        device = route["dev"]
+        source_ip = route["prefsrc"]
+        for interface in query("address", "show", "dev", device):
+            for address in interface.get("addr_info", []):
+                if address.get("local") != source_ip:
+                    continue
+                network = ipaddress.IPv4Interface(
+                    f"{source_ip}/{address['prefixlen']}"
+                ).network
+                if network.prefixlen < 32 and any(
+                    network.subnet_of(private) for private in PRIVATE_NETWORKS
+                ):
+                    return device, source_ip, network
+    except (OSError, subprocess.CalledProcessError, KeyError, ValueError):
+        return None
+    return None
+
+
+lan = detect_lan()
+if lan is None:
+    print("claude-jail: no private IPv4 subnet on the outbound interface; LAN access disabled.",
+          file=sys.stderr)
+else:
+    device, source_ip, network = lan
+    print(f"claude-jail: LAN access enabled on {device} ({source_ip}): {network}", file=sys.stderr)
+    print(network)
+PYTHON
+)
+
+allowed_addresses="127.0.0.1/32 ::1/128"
+if [[ -n $lan_subnet ]]; then
+    allowed_addresses+=" $lan_subnet"
+    setenv_args+=(--setenv="NO_PROXY=$lan_subnet" --setenv="no_proxy=$lan_subnet")
+fi
+
 exec systemd-run --scope --quiet --collect \
     -p IPAddressDeny=any \
-    -p IPAddressAllow=127.0.0.1/32 \
-    -p IPAddressAllow=::1/128 \
-    --uid="$SUDO_UID" --gid="$SUDO_GID" \
-    ${setenv_args[@]+"${setenv_args[@]}"} \
+    -p "IPAddressAllow=$allowed_addresses" \
+    --uid="$run_uid" --gid="$run_gid" \
+    "${setenv_args[@]}" \
     -- "$@"
 JAIL
-sudo chmod 755 "$JAIL_HELPER"
+"${admin[@]}" chmod 755 "$JAIL_HELPER"
 
-printf '%s ALL=(root) NOPASSWD: %s\n' "$(id -un)" "$JAIL_HELPER" | sudo tee "$SUDOERS_FILE" >/dev/null
-sudo chmod 440 "$SUDOERS_FILE"
-sudo visudo -cf "$SUDOERS_FILE" >/dev/null || {
-    sudo rm -f "$SUDOERS_FILE"
-    echo "Error: the generated sudoers rule failed validation and was removed." >&2
-    exit 1
-}
+if (( EUID != 0 )); then
+    printf '%s ALL=(root) NOPASSWD: %s\n' "$(id -un)" "$JAIL_HELPER" |
+        sudo tee "$SUDOERS_FILE" >/dev/null
+    sudo chmod 440 "$SUDOERS_FILE"
+    sudo visudo -cf "$SUDOERS_FILE" >/dev/null || {
+        sudo rm -f "$SUDOERS_FILE"
+        echo "Error: the generated sudoers rule failed validation and was removed." >&2
+        exit 1
+    }
+fi
 
 # Only a real previous wrapper is worth keeping. The native installer leaves a
 # symlink into versions/ here, which must be removed rather than backed up:
@@ -240,7 +310,11 @@ if [[ "$SOCKS_HOST" != "127.0.0.1" ]]; then
     exit 1
 fi
 
-for command_name in python3 systemd-run curl sudo; do
+dependencies=(python3 systemd-run curl)
+if (( EUID != 0 )); then
+    dependencies+=(sudo)
+fi
+for command_name in "${dependencies[@]}"; do
     command -v "$command_name" >/dev/null || {
         echo "Error: required command not found: $command_name" >&2
         exit 1
@@ -337,8 +411,8 @@ export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
 export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL"
 unset ALL_PROXY all_proxy NO_PROXY no_proxy
 
-# The jail. Claude and every child it spawns may address only the two loopback
-# hosts, so the single route out is bridge -> SOCKS5.
+# Claude and its children may reach the permitted loopback addresses and the
+# detected LAN. The only configured path to the internet is bridge -> SOCKS5.
 #
 # It runs under the system manager on purpose: IP filtering is a BPF program
 # that only the system manager can install, and a "--user" scope accepts
@@ -346,15 +420,18 @@ unset ALL_PROXY all_proxy NO_PROXY no_proxy
 # carries the parameters and a sudoers rule of its own, so enforcement does
 # not cost a password prompt on every launch.
 #
-# 127.0.0.53 is deliberately outside the allow list: with the stub resolver
-# unreachable, a child that ignores the proxy variables cannot resolve a name
-# either, so no lookup reaches the local network.
+# The host's systemd-resolved stub at 127.0.0.53 stays outside the allow list.
 JAIL_HELPER=/usr/local/bin/claude-jail
 [[ -x "$JAIL_HELPER" ]] || {
     echo "Error: $JAIL_HELPER is missing. Run linux-native/claude_native_setup.sh again." >&2
     exit 1
 }
-jail=(sudo -n "$JAIL_HELPER")
+if (( EUID == 0 )); then
+    # A root login started with sudo -i may still have the original caller's IDs.
+    jail=(env -u SUDO_UID -u SUDO_GID "$JAIL_HELPER")
+else
+    jail=(sudo -n "$JAIL_HELPER")
+fi
 
 # sudo clears the environment, so hand every variable over explicitly. The
 # proxy variables and TZ were exported above, so they travel with the rest.
@@ -363,16 +440,25 @@ while IFS= read -r -d '' variable; do
 done < <(env -0)
 jail+=(--)
 
-# Never take the filter on trust: a scope that quietly ignored IPAddressDeny
-# would send every request straight out. A UDP write answers immediately -
-# refused outright while the filter is live, accepted the moment it is not -
-# and the address comes from the documentation range, so in the one case a
-# packet is emitted at all it dies at the first hop.
-if timeout 5 "${jail[@]}" bash -c 'exec 3<>/dev/udp/198.51.100.1/9 && printf x >&3' 2>/dev/null; then
-    echo "Error: the network jail is not being enforced - refusing to start Claude." >&2
-    echo "Every request would leave this machine directly, with your real address." >&2
-    exit 1
-fi
+# Probe a denied loopback address in the exact scope that will run Claude.
+# Even with no filter, the test packet stays on this machine.
+read -r -d '' check_filter <<'PYTHON' || true
+import errno
+import os
+import socket
+import sys
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+    try:
+        probe.sendto(b"x", ("127.0.0.2", 9))
+    except OSError as error:
+        if error.errno not in (errno.EPERM, errno.EACCES):
+            sys.exit(f"Error: could not verify the network jail: {error}")
+    else:
+        sys.exit("Error: the network jail is not being enforced - refusing to start Claude.")
+
+os.execv(sys.argv[1], sys.argv[1:])
+PYTHON
 
 # A check at startup only proves where the first packet went; exit nodes rotate
 # under a live session. Keep asking, and cut the tunnel the moment the exit
@@ -391,7 +477,7 @@ fi
 WATCHDOG_PID=$!
 
 set +e
-"${jail[@]}" "$REAL_CLAUDE" "$@"
+"${jail[@]}" /usr/bin/python3 -c "$check_filter" "$REAL_CLAUDE" "$@"
 status=$?
 set -e
 exit "$status"

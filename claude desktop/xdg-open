@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case ${1:-} in
+    https://*)
+        if [[ -z ${CLAUDE_DESKTOP_BROWSER:-} ]]; then
+            printf 'Set CLAUDE_DESKTOP_BROWSER to a native Chromium-based browser before signing in.\n' >&2
+            exit 1
+        fi
+        exec "$CLAUDE_DESKTOP_BROWSER" "--user-data-dir=$CLAUDE_DESKTOP_BROWSER_PROFILE" \
+            --proxy-server=http://127.0.0.1:18118 --proxy-bypass-list='<-loopback>' \
+            --no-first-run -- "$1"
+        ;;
+    claude://*|claude-desktop://*)
+        exec "$CLAUDE_DESKTOP_BINARY" --proxy-server=http://127.0.0.1:18118 \
+            --proxy-bypass-list='<-loopback>' -- "$1"
+        ;;
+    *)
+        printf 'This session only opens HTTPS links and Claude callback URLs.\n' >&2
+        exit 1
+        ;;
+esac
