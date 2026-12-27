@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Launch', 'Check', 'VerifyFirewall')]
+    [ValidateSet('Install', 'Launch', 'Check', 'CheckProxy', 'VerifyFirewall')]
     [string]$Mode = 'Install',
     [switch]$Update
 )
@@ -14,7 +14,9 @@ $installedScript = Join-Path $installDir 'setup-windows.ps1'
 $settingsPath = Join-Path $env:LOCALAPPDATA 'Claude Desktop Proxy\settings.json'
 $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-$blockedAddresses = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::/0')
+# Full-trust desktop loopback remains local. Use the same Any rule as the
+# Windows CLI guard; Windows Firewall rejects explicit zero-length prefixes.
+$blockedAddresses = 'Any'
 
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -47,13 +49,57 @@ function Get-Settings {
 }
 
 function Get-ProxyExitCountry {
-    $country = & $curl @proxyCurl --fail --max-time 10 'https://ipinfo.io/country'
-    if ($LASTEXITCODE -eq 0 -and ("$country".Trim() -cmatch '^[A-Z]{2}$')) {
-        return "$country".Trim()
+    $sources = @(
+        @{ Name = 'IPinfo'; Url = 'https://ipinfo.io/country'; Field = '' }
+        @{ Name = 'Country.is'; Url = 'https://api.country.is/'; Field = 'country' }
+        @{ Name = 'IPWHOIS'; Url = 'https://ipwho.is/?fields=success,country_code'
+            Field = 'country_code'; Status = 'success'; ExpectedStatus = $true }
+        @{ Name = 'ipapi.co'; Url = 'https://ipapi.co/country/'; Field = '' }
+    )
+    $ipApiKey = $env:CLAUDE_IP_API_KEY
+    if (-not $ipApiKey) {
+        $ipApiKey = [Environment]::GetEnvironmentVariable('CLAUDE_IP_API_KEY', 'User')
     }
-    $country = & $curl @proxyCurl --fail --max-time 10 'https://api.country.is/'
-    if ($LASTEXITCODE -eq 0 -and "$country" -match '"country"\s*:\s*"([A-Z]{2})"') {
-        return $Matches[1].ToUpperInvariant()
+    if ($ipApiKey) {
+        $sources += @{ Name = 'IP-API Pro'; Url = 'https://pro.ip-api.com/json/?fields=status,countryCode'
+            Field = 'countryCode'; Status = 'status'; ExpectedStatus = 'success'; UseKey = $true }
+    }
+
+    foreach ($source in $sources) {
+        if ($source.ContainsKey('UseKey')) {
+            # Keep the query key out of the curl command line and verbose output.
+            $url = $source.Url + '&key=' + [Uri]::EscapeDataString($ipApiKey)
+            $body = ('url = "{0}"' -f $url) | & $curl @proxyCurl --fail --max-time 8 --config '-'
+        } else {
+            $body = & $curl @proxyCurl --fail --max-time 8 $source.Url
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Verbose "$($source.Name) lookup failed (curl exit code $LASTEXITCODE)."
+            continue
+        }
+
+        $country = ($body -join "`n").Trim()
+        if ($source.Field) {
+            try { $response = ConvertFrom-Json -InputObject $country -ErrorAction Stop }
+            catch {
+                Write-Verbose "$($source.Name) returned invalid JSON."
+                continue
+            }
+            if ($null -eq $response) { continue }
+            $properties = $response.PSObject.Properties
+            if ($source.ContainsKey('Status') -and
+                ($null -eq $properties[$source.Status] -or $properties[$source.Status].Value -cne $source.ExpectedStatus)) {
+                Write-Verbose "$($source.Name) returned an unsuccessful status."
+                continue
+            }
+            if ($null -eq $properties[$source.Field]) { continue }
+            $country = [string]$properties[$source.Field].Value
+        }
+        if ($country -cmatch '^[A-Z]{2}$') {
+            Write-Verbose "$($source.Name) reported $country."
+            return $country
+        }
+        Write-Verbose "$($source.Name) did not return a two-letter country code."
     }
     return 'unknown'
 }
@@ -61,6 +107,9 @@ function Get-ProxyExitCountry {
 function Assert-Proxy {
     $country = Get-ProxyExitCountry
     if ($country -ne $settings.Country) {
+        if ($country -eq 'unknown') {
+            throw "Could not verify the country through HTTP proxy $proxy. Check its HTTP port or run with -Mode CheckProxy -Verbose for provider results."
+        }
         throw "Proxy $proxy reports '$country'. Expected '$($settings.Country)'."
     }
 }
@@ -133,7 +182,7 @@ function Assert-FirewallGuard($Install) {
         $addresses = $rule[0] | Get-NetFirewallAddressFilter
         $ports = $rule[0] | Get-NetFirewallPortFilter
         if ($app.Program -ine $program -or ($addresses.LocalAddress -join ',') -ne 'Any' -or
-            (($addresses.RemoteAddress | Sort-Object) -join ',') -ne (($blockedAddresses | Sort-Object) -join ',') -or
+            ($addresses.RemoteAddress -join ',') -ne $blockedAddresses -or
             $ports.Protocol -ne 'Any') {
             throw "The firewall filter for '$program' does not match the guard. Re-run setup as administrator."
         }
@@ -196,8 +245,8 @@ function Install-ClaudePackage {
     finally { Remove-Item -LiteralPath $temp -Recurse -Force }
 }
 
-function Assert-ClaudeClosed {
-    if (Get-Process -Name Claude -ErrorAction SilentlyContinue) {
+function Assert-ClaudeClosed($Install) {
+    if (Get-Process -Name Claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $Install.Main }) {
         throw 'Quit Claude Desktop completely, including its notification-area icon, and retry.'
     }
 }
@@ -214,12 +263,19 @@ try {
     $proxyCurl = @('-q', '--silent', '--proxy', $proxy, '--proto', '=https',
         '--proto-redir', '=https', '--connect-timeout', '5')
 
+    if ($Mode -eq 'CheckProxy') {
+        Assert-Proxy
+        Write-Host "HTTP proxy $proxy confirmed in $($settings.Country)."
+        exit 0
+    }
+
     if ($Mode -eq 'Install') {
         if (-not (Test-Administrator)) { throw 'Run setup in Windows PowerShell as Administrator.' }
-        Assert-ClaudeClosed
+        $package = Get-ClaudePackage
+        if ($package) { Assert-ClaudeClosed (Get-ClaudeInstall $package) }
         Assert-FirewallProfiles
         Assert-Proxy
-        if ($Update -or -not (Get-ClaudePackage)) { Install-ClaudePackage }
+        if ($Update -or -not $package) { Install-ClaudePackage }
         $install = Get-ClaudeInstall (Get-ClaudePackage)
         Add-FirewallGuard $install
 
@@ -255,7 +311,7 @@ try {
         exit 0
     }
 
-    Assert-ClaudeClosed
+    Assert-ClaudeClosed $install
     $env:HTTP_PROXY = $proxy
     $env:HTTPS_PROXY = $proxy
     $env:ALL_PROXY = $proxy
