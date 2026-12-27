@@ -14,6 +14,7 @@ $packageFamily = 'Claude_pzs8sxrjxfjjc'
 $installDir = Join-Path $env:ProgramFiles 'Claude Desktop Proxy'
 $installedScript = Join-Path $installDir 'setup-windows.ps1'
 $settingsPath = Join-Path $env:LOCALAPPDATA 'Claude Desktop Proxy\settings.json'
+$launchLogPath = Join-Path (Split-Path $settingsPath) 'launch.log'
 $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 # Full-trust desktop loopback remains local. Use the same Any rule as the
@@ -194,7 +195,17 @@ function Get-ClaudeInstall($Package) {
     if ($main.Count -ne 1 -or $main[0] -notin $programs) {
         throw 'The Claude executable from the MSIX manifest could not be located.'
     }
-    return @{ Main = $main[0]; Programs = $programs; AppId = "$packageFamily!Claude" }
+    $install = @{ Main = $main[0]; Programs = $programs; AppId = "$packageFamily!Claude" }
+    $direct = $manifest.SelectSingleNode(
+        "//*[local-name()='Applications']/*[local-name()='Application' and @Id='ClaudeDirect' and @Executable]"
+    )
+    if ($direct) {
+        $relative = $direct.GetAttribute('Executable').Replace([char]92, $separator)
+        if ([IO.Path]::GetFullPath((Join-Path $root $relative)) -ieq $install.Main) {
+            $install.DirectAppId = "$packageFamily!ClaudeDirect"
+        }
+    }
+    return $install
 }
 
 function Get-GuardStatePath([string]$FullName) {
@@ -322,8 +333,45 @@ function Assert-ClaudeClosed($Install) {
     }
 }
 
+function Write-LaunchLog([string]$Message) {
+    if ($Mode -ne 'Launch') { return }
+    $line = '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $Message
+    Write-Verbose $line
+    try { Add-Content -LiteralPath $launchLogPath -Value $line -Encoding UTF8 }
+    catch { Write-Verbose "Could not write the launch log: $($_.Exception.Message)" }
+}
+
+function Start-GuardedClaude($Install, [string]$Arguments) {
+    $appIds = @($Install.AppId)
+    if ($Install.PSObject.Properties['DirectAppId'] -and $Install.DirectAppId) {
+        $appIds += $Install.DirectAppId
+    }
+    $errors = @()
+    foreach ($appId in $appIds) {
+        Assert-ClaudeClosed $Install
+        Write-LaunchLog "Activating $appId."
+        try {
+            $processId = [ClaudeDesktopProxy.PackagedApp]::Activate($appId, $Arguments)
+            if (-not $processId) { throw 'Windows did not return a Claude Desktop process ID.' }
+            Write-LaunchLog "Windows returned process $processId."
+            $process = Get-Process -Id $processId
+            if ($process.ProcessName -ine 'Claude') { throw "Process $processId is not Claude Desktop." }
+            if ($process.WaitForExit(2000)) { throw "Process $processId exited during startup." }
+        }
+        catch {
+            $message = "${appId}: $($_.Exception.Message)"
+            Write-LaunchLog $message
+            $errors += $message
+            continue
+        }
+        return $process
+    }
+    throw ($errors -join "`n")
+}
+
 $stage = 'Verify Windows Firewall'
 try {
+    Write-LaunchLog 'Claude (Protected) started.'
     if ($Mode -eq 'VerifyFirewall') {
         if (-not (Test-Administrator)) { throw 'Firewall verification requires administrator privileges.' }
         $targetPackage = if ($PackageFullName) {
@@ -391,11 +439,14 @@ try {
         throw 'Open Claude (Protected) from the desktop or Start menu in your normal Windows session.'
     }
     $stage = 'Read the MSIX guard configuration'
+    Write-LaunchLog $stage
     $package = Get-ClaudePackage
     $install = Get-GuardedInstall $package
     $stage = 'Verify Windows Firewall'
+    Write-LaunchLog $stage
     Assert-GuardForLaunch $install $package.PackageFullName
     $stage = 'Check the protected proxy'
+    Write-LaunchLog $stage
     Assert-Proxy
     Assert-ClaudeProxyTransport
     if ($Mode -eq 'Check') {
@@ -404,9 +455,10 @@ try {
     }
 
     $stage = 'Check the Claude Desktop proxy policy'
+    Write-LaunchLog $stage
     Set-ClaudeProxyPolicy
     $stage = 'Activate the Claude Desktop MSIX'
-    Assert-ClaudeClosed $install
+    Write-LaunchLog $stage
     $arguments = @(
         "--proxy-server=$proxy", '--proxy-bypass-list=<-loopback>', '--disable-quic',
         '--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost"'
@@ -433,7 +485,7 @@ namespace ClaudeDesktopProxy {
             var manager = (IApplicationActivationManager)Activator.CreateInstance(managerType);
             try {
                 uint processId;
-                Marshal.ThrowExceptionForHR(manager.ActivateApplication(appUserModelId, arguments, 2, out processId));
+                Marshal.ThrowExceptionForHR(manager.ActivateApplication(appUserModelId, arguments, 0, out processId));
                 return processId;
             } finally {
                 Marshal.ReleaseComObject(manager);
@@ -446,9 +498,9 @@ namespace ClaudeDesktopProxy {
     if ((Get-ClaudePackage).PackageFullName -ne $package.PackageFullName) {
         throw 'Claude Desktop changed versions during launch. Re-run setup as administrator.'
     }
-    $appProcessId = [ClaudeDesktopProxy.PackagedApp]::Activate($install.AppId, $arguments)
-    $app = Get-Process -Id $appProcessId
+    $app = Start-GuardedClaude $install $arguments
     $stage = 'Monitor the protected proxy'
+    Write-LaunchLog "Monitoring Claude Desktop process $($app.Id)."
     try {
         while (-not $app.WaitForExit([int]$settings.Recheck * 1000)) {
             Assert-Proxy
@@ -461,14 +513,19 @@ namespace ClaudeDesktopProxy {
             if (-not $app.WaitForExit(3000)) { Stop-Process -Id $app.Id -Force }
         }
     }
+    Write-LaunchLog 'Claude Desktop closed.'
     exit 0
 }
 catch {
     $errorText = "${stage}: $($_.Exception.Message)"
-    if ($Mode -eq 'Launch') {
-        $shell = New-Object -ComObject WScript.Shell
-        [void]$shell.Popup($errorText, 0, 'Claude (Protected)', 16)
-    }
+    Write-LaunchLog $errorText
     [Console]::Error.WriteLine($errorText)
+    if ($Mode -eq 'Launch') {
+        try {
+            $shell = New-Object -ComObject WScript.Shell
+            [void]$shell.Popup("$errorText`n`nLaunch log: $launchLogPath", 0, 'Claude (Protected)', 16)
+        }
+        catch { Write-LaunchLog "Could not show the error dialog: $($_.Exception.Message)" }
+    }
     exit 1
 }

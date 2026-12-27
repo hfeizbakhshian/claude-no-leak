@@ -257,6 +257,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\claude desktop\setup-
 
 میانبر برنامه را با شناسهٔ MSIX در نشست عادی ویندوز باز می‌کند. اگر خواندن قوانین فایروال به مجوز مدیر نیاز داشته باشد، UAC فقط برای بررسی قوانین باز می‌شود. برای به‌روزرسانی میانبر قدیمی، دستور نصب را دوباره اجرا کنید.
 
+اگر میانبر پنجره‌ای باز نکرد، گزارش آخرین اجرا را با `Get-Content "$env:LOCALAPPDATA\Claude Desktop Proxy\launch.log" -Tail 30` در PowerShell بخوانید.
+
 نصب، پراکسی را با گزینهٔ رسمی `egressProxyUrl` در سیاست حساب ویندوز برای Claude Desktop ثبت می‌کند. اگر سیاست سراسری سازمان روی دستگاه وجود داشته باشد، اولویت با آن است. [راهنمای تنظیم پراکسی Claude Desktop](https://claude.com/docs/third-party/claude-desktop/network-proxy)
 
 پیش‌فرض کشور خروجی `DE` و فاصلهٔ پایش ۱۲۰ ثانیه است. پیش از نصب می‌توانید `CLAUDE_PROXY_PORT`، `CLAUDE_EXPECTED_COUNTRY` و `CLAUDE_COUNTRY_RECHECK_SECONDS` را تنظیم کنید. اگر پراکسی قطع شود یا کشور خروجی دیگر تأیید نشود، لانچر برنامه را می‌بندد.
