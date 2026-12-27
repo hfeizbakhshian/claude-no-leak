@@ -79,7 +79,7 @@ function Set-ClaudeProxyPolicy([switch]$Apply) {
         if ($pacProperty) { $pac = $pacProperty.Value }
     }
     if ($pac) { throw "Claude already has a proxy PAC policy at $path. Resolve it before using the protected launcher." }
-    if ($pinned -eq $proxy) { return }
+    if ($pinned -eq $proxy) { return $true }
     if ($pinned -and ($machinePolicy -or -not $Apply -or $pinned -ne $settings.ManagedProxy)) {
         throw "Claude's proxy policy at $path differs from $proxy. Review the policy or re-run setup with the matching proxy port."
     }
@@ -91,6 +91,7 @@ function Set-ClaudeProxyPolicy([switch]$Apply) {
     if (-not (Test-Path -LiteralPath $userPath)) { New-Item -Path $userPath -Force | Out-Null }
     New-ItemProperty -LiteralPath $userPath -Name 'egressProxyUrl' -PropertyType String -Value $proxy -Force | Out-Null
     $settings.ManagedProxy = $proxy
+    return $true
 }
 
 function Get-ProxyExitCountry {
@@ -366,12 +367,64 @@ function Wait-ClaudeMainWindow($Process) {
     return $true
 }
 
-function Start-GuardedClaude($Install, [string]$Arguments) {
+function Start-ClaudeFromWindowsShell($Install) {
+    Assert-ClaudeClosed $Install
+    $startedAt = Get-Date
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    Write-LaunchLog 'Trying the Windows Shell entry with the verified Claude proxy policy.'
+    $explorer = Join-Path $env:SystemRoot 'explorer.exe'
+    Start-Process -FilePath $explorer -ArgumentList "shell:AppsFolder\$($Install.AppId)"
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $process = Find-ClaudeHandoff $Install $sessionId $startedAt
+        if ($process) {
+            Write-LaunchLog "Windows Shell started Claude Desktop process $($process.Id)."
+            if (Wait-ClaudeMainWindow $process) { return $process }
+            throw "Windows Shell started process $($process.Id), which then exited."
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    throw 'Windows Shell did not leave a running Claude Desktop process.'
+}
+
+function Write-ClaudeStartupDiagnostics([datetime]$StartedAt) {
+    $logDirs = @(
+        (Join-Path $env:LOCALAPPDATA 'Claude\logs')
+        (Join-Path $env:APPDATA 'Claude\logs')
+        (Join-Path $env:LOCALAPPDATA "Packages\$packageFamily\LocalCache\Roaming\Claude\logs")
+        (Join-Path $env:LOCALAPPDATA "Packages\$packageFamily\LocalCache\Local\Claude\logs")
+    )
+    $mainLogs = @(foreach ($dir in $logDirs) {
+        if (Test-Path -LiteralPath $dir) {
+            Get-ChildItem -LiteralPath $dir -Filter 'main*.log' -File -ErrorAction SilentlyContinue
+        }
+    })
+    if ($mainLogs.Count) {
+        foreach ($log in $mainLogs | Sort-Object LastWriteTime -Descending | Select-Object -First 3) {
+            Write-LaunchLog "Claude app log: $($log.FullName), last changed $($log.LastWriteTime)."
+        }
+    } else {
+        Write-LaunchLog 'No Claude main log was found in the standard or MSIX log directories.'
+    }
+
+    foreach ($channel in @('Microsoft-Windows-AppModel-Runtime/Admin', 'Application')) {
+        try {
+            $events = Get-WinEvent -FilterHashtable @{ LogName = $channel; StartTime = $StartedAt.AddSeconds(-2) } `
+                -MaxEvents 40 -ErrorAction SilentlyContinue
+            foreach ($event in $events | Where-Object { $_.Message -match 'claude' } | Select-Object -First 6) {
+                Write-LaunchLog "Windows event $($event.ProviderName)/$($event.Id): $($event.Message.Trim())"
+            }
+        }
+        catch { Write-LaunchLog "Could not read Windows events from ${channel}: $($_.Exception.Message)" }
+    }
+}
+
+function Start-GuardedClaude($Install, [string]$Arguments, [switch]$UseWindowsShell) {
     $appIds = @($Install.AppId)
     if ($Install.PSObject.Properties['DirectAppId'] -and $Install.DirectAppId) {
         $appIds += $Install.DirectAppId
     }
     $errors = @()
+    $attemptStartedAt = Get-Date
     foreach ($appId in $appIds) {
         Assert-ClaudeClosed $Install
         Write-LaunchLog "Activating $appId."
@@ -387,7 +440,10 @@ function Start-GuardedClaude($Install, [string]$Arguments) {
             }
             $exitDetails = ''
             if ($process -and $process.HasExited) {
-                try { $exitDetails = " (exit code $($process.ExitCode))" }
+                try {
+                    $exitCode = $process.ExitCode
+                    if ($null -ne $exitCode) { $exitDetails = " (exit code $exitCode)" }
+                }
                 catch { Write-LaunchLog "Windows did not provide the exit code for process $processId." }
             }
             for ($attempt = 0; $attempt -lt 5; $attempt++) {
@@ -412,6 +468,16 @@ function Start-GuardedClaude($Install, [string]$Arguments) {
             continue
         }
     }
+    if ($UseWindowsShell) {
+        try { return (Start-ClaudeFromWindowsShell $Install) }
+        catch {
+            $message = "Windows Shell: $($_.Exception.Message)"
+            Write-LaunchLog $message
+            $errors += $message
+        }
+    }
+    try { Write-ClaudeStartupDiagnostics $attemptStartedAt }
+    catch { Write-LaunchLog "Startup diagnostics failed: $($_.Exception.Message)" }
     throw ($errors -join "`n")
 }
 
@@ -459,7 +525,7 @@ try {
         $install = Get-ClaudeInstall $package
         Add-FirewallGuard $install
         $stage = 'Configure the Claude Desktop proxy policy'
-        Set-ClaudeProxyPolicy -Apply
+        [void](Set-ClaudeProxyPolicy -Apply)
 
         New-Item -ItemType Directory -Force -Path $installDir, (Split-Path $settingsPath) | Out-Null
         if ($PSCommandPath -ine $installedScript) {
@@ -502,7 +568,7 @@ try {
 
     $stage = 'Check the Claude Desktop proxy policy'
     Write-LaunchLog $stage
-    Set-ClaudeProxyPolicy
+    $proxyPolicyMatches = [bool](Set-ClaudeProxyPolicy)
     $stage = 'Activate the Claude Desktop MSIX'
     Write-LaunchLog $stage
     $arguments = @(
@@ -573,7 +639,7 @@ namespace ClaudeDesktopProxy {
     if ((Get-ClaudePackage).PackageFullName -ne $package.PackageFullName) {
         throw 'Claude Desktop changed versions during launch. Re-run setup as administrator.'
     }
-    $app = Start-GuardedClaude $install $arguments
+    $app = Start-GuardedClaude $install $arguments -UseWindowsShell:$proxyPolicyMatches
     $stage = 'Monitor the protected proxy'
     Write-LaunchLog "Monitoring Claude Desktop process $($app.Id)."
     try {
