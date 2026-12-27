@@ -27,10 +27,15 @@ function Test-Administrator {
 }
 
 function Get-Settings {
-    $settings = @{ Port = '10808'; Country = 'DE'; Recheck = '120' }
+    $settings = @{ Port = '10808'; Country = 'DE'; Recheck = '120'; ManagedProxy = '' }
     if (Test-Path -LiteralPath $settingsPath) {
         $saved = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
-        $settings = @{ Port = "$($saved.Port)"; Country = "$($saved.Country)"; Recheck = "$($saved.Recheck)" }
+        $settings.Port = "$($saved.Port)"
+        $settings.Country = "$($saved.Country)"
+        $settings.Recheck = "$($saved.Recheck)"
+        if ($saved.PSObject.Properties['ManagedProxy']) {
+            $settings.ManagedProxy = [string]$saved.ManagedProxy
+        }
     }
     if ($env:CLAUDE_PROXY_PORT) { $settings.Port = $env:CLAUDE_PROXY_PORT }
     if ($env:CLAUDE_EXPECTED_COUNTRY) { $settings.Country = $env:CLAUDE_EXPECTED_COUNTRY }
@@ -50,12 +55,36 @@ function Get-Settings {
     return $settings
 }
 
+function Set-ClaudeProxyPolicy([switch]$Apply) {
+    $machinePath = 'HKLM:\SOFTWARE\Policies\Claude'
+    $userPath = 'HKCU:\SOFTWARE\Policies\Claude'
+    $machine = Get-ItemProperty -LiteralPath $machinePath -ErrorAction SilentlyContinue
+    $machinePolicy = $machine -and
+        @($machine.PSObject.Properties.Name | Where-Object { $_ -notlike 'PS*' }).Count -gt 0
+    $path = if ($machinePolicy) { $machinePath } else { $userPath }
+    $pinned = Get-ItemPropertyValue -LiteralPath $path -Name 'egressProxyUrl' -ErrorAction SilentlyContinue
+    $pac = Get-ItemPropertyValue -LiteralPath $path -Name 'egressProxyPacUrl' -ErrorAction SilentlyContinue
+    if ($pac) { throw "Claude already has a proxy PAC policy at $path. Resolve it before using the protected launcher." }
+    if ($pinned -eq $proxy) { return }
+    if ($pinned -and ($machinePolicy -or -not $Apply -or $pinned -ne $settings.ManagedProxy)) {
+        throw "Claude's proxy policy at $path differs from $proxy. Review the policy or re-run setup with the matching proxy port."
+    }
+    if (-not $Apply) { return }
+    if ($machinePolicy) {
+        Write-Warning "Machine-wide Claude policy takes precedence. The launcher will pass $proxy as an Electron argument."
+        return
+    }
+    if (-not (Test-Path -LiteralPath $userPath)) { New-Item -Path $userPath -Force | Out-Null }
+    New-ItemProperty -LiteralPath $userPath -Name 'egressProxyUrl' -PropertyType String -Value $proxy -Force | Out-Null
+    $settings.ManagedProxy = $proxy
+}
+
 function Get-ProxyExitCountry {
     $sources = @(
         @{ Name = 'IPinfo'; Url = 'https://ipinfo.io/country'; Field = '' }
-        @{ Name = 'Country.is'; Url = 'https://api.country.is/'; Field = 'country' }
         @{ Name = 'IPWHOIS'; Url = 'https://ipwho.is/?fields=success,country_code'
             Field = 'country_code'; Status = 'success'; ExpectedStatus = $true }
+        @{ Name = 'Country.is'; Url = 'https://api.country.is/'; Field = 'country' }
         @{ Name = 'ipapi.co'; Url = 'https://ipapi.co/country/'; Field = '' }
     )
     $ipApiKey = $env:CLAUDE_IP_API_KEY
@@ -71,9 +100,9 @@ function Get-ProxyExitCountry {
         if ($source.ContainsKey('UseKey')) {
             # Keep the query key out of the curl command line and verbose output.
             $url = $source.Url + '&key=' + [Uri]::EscapeDataString($ipApiKey)
-            $body = ('url = "{0}"' -f $url) | & $curl @proxyCurl --fail --max-time 8 --config '-'
+            $body = ('url = "{0}"' -f $url) | & $curl @proxyCurl --fail --max-time 5 --config '-'
         } else {
-            $body = & $curl @proxyCurl --fail --max-time 8 $source.Url
+            $body = & $curl @proxyCurl --fail --max-time 5 $source.Url
         }
         if ($LASTEXITCODE -ne 0) {
             Write-Verbose "$($source.Name) lookup failed (curl exit code $LASTEXITCODE)."
@@ -114,6 +143,14 @@ function Assert-Proxy {
         }
         throw "Proxy $proxy reports '$country'. Expected '$($settings.Country)'."
     }
+}
+
+function Assert-ClaudeProxyTransport {
+    $status = & $curl @proxyCurl --show-error --max-time 12 --output NUL --write-out '%{http_code}' 'https://claude.ai/'
+    if ($LASTEXITCODE -ne 0 -or $status -notmatch '^[1-5][0-9]{2}$') {
+        throw "Claude.ai could not be reached through $proxy (curl exit code $LASTEXITCODE)."
+    }
+    Write-Verbose "Claude.ai returned HTTP $status through $proxy."
 }
 
 function Get-ClaudePackage {
@@ -292,12 +329,14 @@ try {
     $proxy = 'http://127.0.0.1:{0}' -f [int]$settings.Port
     Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue
     $proxyCurl = @('-q', '--silent', '--proxy', $proxy, '--proto', '=https',
-        '--proto-redir', '=https', '--connect-timeout', '5')
+        '--proto-redir', '=https', '--connect-timeout', '4')
 
     if ($Mode -eq 'CheckProxy') {
         $stage = 'Check proxy country'
         Assert-Proxy
-        Write-Host "HTTP proxy $proxy confirmed in $($settings.Country)."
+        $stage = 'Check the route to Claude.ai'
+        Assert-ClaudeProxyTransport
+        Write-Host "HTTP proxy $proxy confirmed in $($settings.Country). Claude.ai responded through it."
         exit 0
     }
 
@@ -312,6 +351,8 @@ try {
         $package = Get-ClaudePackage
         $install = Get-ClaudeInstall $package
         Add-FirewallGuard $install
+        $stage = 'Configure the Claude Desktop proxy policy'
+        Set-ClaudeProxyPolicy -Apply
 
         New-Item -ItemType Directory -Force -Path $installDir, (Split-Path $settingsPath) | Out-Null
         if ($PSCommandPath -ine $installedScript) {
@@ -343,13 +384,14 @@ try {
     Assert-GuardForLaunch $install $package.PackageFullName
     $stage = 'Check the protected proxy'
     Assert-Proxy
-    & $curl @proxyCurl --show-error --max-time 15 --output NUL 'https://claude.ai/'
-    if ($LASTEXITCODE -ne 0) { throw 'Claude.ai is unreachable through the proxy.' }
+    Assert-ClaudeProxyTransport
     if ($Mode -eq 'Check') {
         Write-Host 'Active firewall rules and the proxy are ready.'
         exit 0
     }
 
+    $stage = 'Check the Claude Desktop proxy policy'
+    Set-ClaudeProxyPolicy
     $stage = 'Activate the Claude Desktop MSIX'
     Assert-ClaudeClosed $install
     $arguments = @(
