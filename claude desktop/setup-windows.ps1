@@ -341,6 +341,31 @@ function Write-LaunchLog([string]$Message) {
     catch { Write-Verbose "Could not write the launch log: $($_.Exception.Message)" }
 }
 
+function Find-ClaudeHandoff($Install, [int]$SessionId, [datetime]$StartedAt) {
+    # MSIX activation can return a starter process that exits after handing
+    # off to Electron. Only follow the guarded executable in this session.
+    $running = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'Claude.exe' AND SessionId = $SessionId" |
+        Where-Object {
+            $_.ExecutablePath -ieq $Install.Main -and $_.CreationDate -and $_.CreationDate -ge $StartedAt -and
+            $_.CommandLine -and $_.CommandLine -notmatch '(?:^|[\s"])--type(?:=|[\s"])'
+        })
+    if ($running.Count -eq 1) {
+        Get-Process -Id $running[0].ProcessId -ErrorAction SilentlyContinue
+    }
+}
+
+function Wait-ClaudeMainWindow($Process) {
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        if ($Process.WaitForExit(250)) { return $false }
+        if ([ClaudeDesktopProxy.PackagedApp]::ShowMainWindow($Process.Id)) {
+            Write-LaunchLog "Claude Desktop window is visible (process $($Process.Id))."
+            return $true
+        }
+    }
+    Write-LaunchLog "Claude Desktop process $($Process.Id) is running; no main window was visible after five seconds."
+    return $true
+}
+
 function Start-GuardedClaude($Install, [string]$Arguments) {
     $appIds = @($Install.AppId)
     if ($Install.PSObject.Properties['DirectAppId'] -and $Install.DirectAppId) {
@@ -351,12 +376,34 @@ function Start-GuardedClaude($Install, [string]$Arguments) {
         Assert-ClaudeClosed $Install
         Write-LaunchLog "Activating $appId."
         try {
+            $startedAt = Get-Date
+            $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
             $processId = [ClaudeDesktopProxy.PackagedApp]::Activate($appId, $Arguments)
             if (-not $processId) { throw 'Windows did not return a Claude Desktop process ID.' }
             Write-LaunchLog "Windows returned process $processId."
-            $process = Get-Process -Id $processId
-            if ($process.ProcessName -ine 'Claude') { throw "Process $processId is not Claude Desktop." }
-            if ($process.WaitForExit(2000)) { throw "Process $processId exited during startup." }
+            $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+            if ($process -and $process.ProcessName -ieq 'Claude' -and (Wait-ClaudeMainWindow $process)) {
+                return $process
+            }
+            $exitDetails = ''
+            if ($process -and $process.HasExited) {
+                try { $exitDetails = " (exit code $($process.ExitCode))" }
+                catch { Write-LaunchLog "Windows did not provide the exit code for process $processId." }
+            }
+            for ($attempt = 0; $attempt -lt 5; $attempt++) {
+                try { $handoff = Find-ClaudeHandoff $Install $sessionId $startedAt }
+                catch {
+                    Write-LaunchLog "Could not look for a replacement process: $($_.Exception.Message)"
+                    break
+                }
+                if ($handoff) {
+                    Write-LaunchLog "Following the Claude Desktop handoff from process $processId to $($handoff.Id)."
+                    if (Wait-ClaudeMainWindow $handoff) { return $handoff }
+                    break
+                }
+                Start-Sleep -Milliseconds 250
+            }
+            throw "Process $processId exited during startup$exitDetails and no Claude Desktop process took over."
         }
         catch {
             $message = "${appId}: $($_.Exception.Message)"
@@ -364,7 +411,6 @@ function Start-GuardedClaude($Install, [string]$Arguments) {
             $errors += $message
             continue
         }
-        return $process
     }
     throw ($errors -join "`n")
 }
@@ -460,16 +506,45 @@ try {
     $stage = 'Activate the Claude Desktop MSIX'
     Write-LaunchLog $stage
     $arguments = @(
-        "--proxy-server=$proxy", '--proxy-bypass-list=<-loopback>', '--disable-quic',
+        "--proxy-server=$proxy", '--disable-quic',
         '--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost"'
     ) -join ' '
     if (-not ('ClaudeDesktopProxy.PackagedApp' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace ClaudeDesktopProxy {
     public static class PackagedApp {
+        private delegate bool EnumWindowsCallback(IntPtr window, IntPtr value);
+
+        [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr value);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr window);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr window, int command);
+        [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
+
+        public static bool ShowMainWindow(uint processId) {
+            bool found = false;
+            EnumWindows(delegate(IntPtr window, IntPtr value) {
+                uint owner;
+                GetWindowThreadProcessId(window, out owner);
+                if (owner != processId || GetWindowTextLength(window) == 0) return true;
+                var name = new StringBuilder(64);
+                GetClassName(window, name, name.Capacity);
+                if (name.ToString() != "Chrome_WidgetWin_1") return true;
+                found = IsWindowVisible(window) && !IsIconic(window);
+                if (!found) ShowWindowAsync(window, 9); // SW_RESTORE
+                else SetForegroundWindow(window);
+                return false;
+            }, IntPtr.Zero);
+            return found;
+        }
+
         [ComImport, Guid("2E941141-7F97-4756-BA1D-9DECDE894A3D")]
         [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IApplicationActivationManager {
