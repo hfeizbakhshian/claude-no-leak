@@ -58,12 +58,25 @@ function Get-Settings {
 function Set-ClaudeProxyPolicy([switch]$Apply) {
     $machinePath = 'HKLM:\SOFTWARE\Policies\Claude'
     $userPath = 'HKCU:\SOFTWARE\Policies\Claude'
-    $machine = Get-ItemProperty -LiteralPath $machinePath -ErrorAction SilentlyContinue
+    $machine = if (Test-Path -LiteralPath $machinePath) {
+        Get-ItemProperty -LiteralPath $machinePath
+    }
     $machinePolicy = $machine -and
         @($machine.PSObject.Properties.Name | Where-Object { $_ -notlike 'PS*' }).Count -gt 0
     $path = if ($machinePolicy) { $machinePath } else { $userPath }
-    $pinned = Get-ItemPropertyValue -LiteralPath $path -Name 'egressProxyUrl' -ErrorAction SilentlyContinue
-    $pac = Get-ItemPropertyValue -LiteralPath $path -Name 'egressProxyPacUrl' -ErrorAction SilentlyContinue
+    $policy = if ($machinePolicy) {
+        $machine
+    } elseif (Test-Path -LiteralPath $userPath) {
+        Get-ItemProperty -LiteralPath $userPath
+    }
+    $pinned = $null
+    $pac = $null
+    if ($policy) {
+        $pinnedProperty = $policy.PSObject.Properties['egressProxyUrl']
+        $pacProperty = $policy.PSObject.Properties['egressProxyPacUrl']
+        if ($pinnedProperty) { $pinned = $pinnedProperty.Value }
+        if ($pacProperty) { $pac = $pacProperty.Value }
+    }
     if ($pac) { throw "Claude already has a proxy PAC policy at $path. Resolve it before using the protected launcher." }
     if ($pinned -eq $proxy) { return }
     if ($pinned -and ($machinePolicy -or -not $Apply -or $pinned -ne $settings.ManagedProxy)) {
