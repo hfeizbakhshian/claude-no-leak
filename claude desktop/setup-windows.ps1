@@ -3,7 +3,9 @@
 param(
     [ValidateSet('Install', 'Launch', 'Check', 'CheckProxy', 'VerifyFirewall')]
     [string]$Mode = 'Install',
-    [switch]$Update
+    [switch]$Update,
+    [ValidatePattern('^Claude_[A-Za-z0-9._-]+_pzs8sxrjxfjjc$')]
+    [string]$PackageFullName
 )
 
 Set-StrictMode -Version Latest
@@ -142,7 +144,22 @@ function Get-ClaudeInstall($Package) {
     if ($main.Count -ne 1 -or $main[0] -notin $programs) {
         throw 'The Claude executable from the MSIX manifest could not be located.'
     }
-    return @{ Main = $main[0]; Programs = $programs }
+    return @{ Main = $main[0]; Programs = $programs; AppId = "$packageFamily!Claude" }
+}
+
+function Get-GuardStatePath([string]$FullName) {
+    Join-Path $installDir "$FullName.guard.json"
+}
+
+function Get-GuardedInstall($Package) {
+    if (-not $Package) { throw 'Install the Claude Desktop MSIX with this script first.' }
+    $statePath = Get-GuardStatePath $Package.PackageFullName
+    if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) {
+        throw 'This MSIX version has no guard configuration. Re-run setup as administrator.'
+    }
+    # Setup writes this file under Program Files. Standard-user launches can
+    # verify the configured paths without enumerating the WindowsApps folder.
+    Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
 }
 
 function Get-RuleName([string]$Program) {
@@ -207,14 +224,18 @@ function Add-FirewallGuard($Install) {
     Assert-FirewallGuard $Install
 }
 
-function Assert-GuardForLaunch($Install) {
+function Assert-GuardForLaunch($Install, [string]$FullName) {
     try { Assert-FirewallGuard $Install }
     catch {
-        if ($_.FullyQualifiedErrorId -notmatch 'AccessDenied|0x80041003|0x80070005' -and
-            $_.Exception -isnot [UnauthorizedAccessException]) { throw }
+        $permissionDenied = $_.CategoryInfo.Category -eq 'PermissionDenied' -or
+            $_.FullyQualifiedErrorId -match 'AccessDenied|0x80041003|0x80070005' -or
+            $_.Exception -is [UnauthorizedAccessException] -or
+            $_.Exception.HResult -in -2147024891, -2147217405
+        if (-not $permissionDenied -or (Test-Administrator)) { throw }
         if (-not (Test-Path -LiteralPath $installedScript -PathType Leaf)) { throw }
         $verify = Start-Process -FilePath $windowsPowerShell -Verb RunAs -Wait -PassThru -ArgumentList (
-            '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Mode VerifyFirewall' -f $installedScript
+            '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Mode VerifyFirewall -PackageFullName "{1}"' -f
+                $installedScript, $FullName
         )
         if ($verify.ExitCode -ne 0) { throw 'The elevated firewall verification failed.' }
     }
@@ -251,12 +272,22 @@ function Assert-ClaudeClosed($Install) {
     }
 }
 
+$stage = 'Verify Windows Firewall'
 try {
     if ($Mode -eq 'VerifyFirewall') {
-        Assert-FirewallGuard (Get-ClaudeInstall (Get-ClaudePackage))
+        if (-not (Test-Administrator)) { throw 'Firewall verification requires administrator privileges.' }
+        $targetPackage = if ($PackageFullName) {
+            Get-AppxPackage -AllUsers -Name Claude | Where-Object {
+                $_.PackageFullName -eq $PackageFullName -and $_.PackageFamilyName -eq $packageFamily
+            } | Select-Object -First 1
+        } else {
+            Get-ClaudePackage
+        }
+        Assert-FirewallGuard (Get-GuardedInstall $targetPackage)
         exit 0
     }
 
+    $stage = 'Read proxy settings'
     $settings = Get-Settings
     $proxy = 'http://127.0.0.1:{0}' -f [int]$settings.Port
     Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue
@@ -264,25 +295,29 @@ try {
         '--proto-redir', '=https', '--connect-timeout', '5')
 
     if ($Mode -eq 'CheckProxy') {
+        $stage = 'Check proxy country'
         Assert-Proxy
         Write-Host "HTTP proxy $proxy confirmed in $($settings.Country)."
         exit 0
     }
 
     if ($Mode -eq 'Install') {
+        $stage = 'Set up Claude Desktop'
         if (-not (Test-Administrator)) { throw 'Run setup in Windows PowerShell as Administrator.' }
         $package = Get-ClaudePackage
         if ($package) { Assert-ClaudeClosed (Get-ClaudeInstall $package) }
         Assert-FirewallProfiles
         Assert-Proxy
         if ($Update -or -not $package) { Install-ClaudePackage }
-        $install = Get-ClaudeInstall (Get-ClaudePackage)
+        $package = Get-ClaudePackage
+        $install = Get-ClaudeInstall $package
         Add-FirewallGuard $install
 
         New-Item -ItemType Directory -Force -Path $installDir, (Split-Path $settingsPath) | Out-Null
         if ($PSCommandPath -ine $installedScript) {
             Copy-Item -LiteralPath $PSCommandPath -Destination $installedScript -Force
         }
+        $install | ConvertTo-Json | Set-Content -LiteralPath (Get-GuardStatePath $package.PackageFullName) -Encoding UTF8
         $settings | ConvertTo-Json | Set-Content -LiteralPath $settingsPath -Encoding UTF8
         $shell = New-Object -ComObject WScript.Shell
         $desktop = [Environment]::GetFolderPath('DesktopDirectory')
@@ -301,8 +336,12 @@ try {
     if ($Mode -eq 'Launch' -and (Test-Administrator)) {
         throw 'Open Claude (Protected) from the desktop or Start menu in your normal Windows session.'
     }
-    $install = Get-ClaudeInstall (Get-ClaudePackage)
-    Assert-GuardForLaunch $install
+    $stage = 'Read the MSIX guard configuration'
+    $package = Get-ClaudePackage
+    $install = Get-GuardedInstall $package
+    $stage = 'Verify Windows Firewall'
+    Assert-GuardForLaunch $install $package.PackageFullName
+    $stage = 'Check the protected proxy'
     Assert-Proxy
     & $curl @proxyCurl --show-error --max-time 15 --output NUL 'https://claude.ai/'
     if ($LASTEXITCODE -ne 0) { throw 'Claude.ai is unreachable through the proxy.' }
@@ -311,14 +350,50 @@ try {
         exit 0
     }
 
+    $stage = 'Activate the Claude Desktop MSIX'
     Assert-ClaudeClosed $install
-    $env:HTTP_PROXY = $proxy
-    $env:HTTPS_PROXY = $proxy
-    $env:ALL_PROXY = $proxy
-    $app = Start-Process -FilePath $install.Main -WorkingDirectory (Split-Path $install.Main) -PassThru -ArgumentList @(
+    $arguments = @(
         "--proxy-server=$proxy", '--proxy-bypass-list=<-loopback>', '--disable-quic',
         '--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost"'
-    )
+    ) -join ' '
+    if (-not ('ClaudeDesktopProxy.PackagedApp' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace ClaudeDesktopProxy {
+    public static class PackagedApp {
+        [ComImport, Guid("2E941141-7F97-4756-BA1D-9DECDE894A3D")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IApplicationActivationManager {
+            [PreserveSig]
+            int ActivateApplication(
+                [MarshalAs(UnmanagedType.LPWStr)] string appUserModelId,
+                [MarshalAs(UnmanagedType.LPWStr)] string arguments,
+                uint options, out uint processId);
+        }
+
+        public static uint Activate(string appUserModelId, string arguments) {
+            var managerType = Type.GetTypeFromCLSID(new Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C"), true);
+            var manager = (IApplicationActivationManager)Activator.CreateInstance(managerType);
+            try {
+                uint processId;
+                Marshal.ThrowExceptionForHR(manager.ActivateApplication(appUserModelId, arguments, 2, out processId));
+                return processId;
+            } finally {
+                Marshal.ReleaseComObject(manager);
+            }
+        }
+    }
+}
+'@
+    }
+    if ((Get-ClaudePackage).PackageFullName -ne $package.PackageFullName) {
+        throw 'Claude Desktop changed versions during launch. Re-run setup as administrator.'
+    }
+    $appProcessId = [ClaudeDesktopProxy.PackagedApp]::Activate($install.AppId, $arguments)
+    $app = Get-Process -Id $appProcessId
+    $stage = 'Monitor the protected proxy'
     try {
         while (-not $app.WaitForExit([int]$settings.Recheck * 1000)) {
             Assert-Proxy
@@ -331,13 +406,14 @@ try {
             if (-not $app.WaitForExit(3000)) { Stop-Process -Id $app.Id -Force }
         }
     }
-    exit $app.ExitCode
+    exit 0
 }
 catch {
+    $errorText = "${stage}: $($_.Exception.Message)"
     if ($Mode -eq 'Launch') {
         $shell = New-Object -ComObject WScript.Shell
-        [void]$shell.Popup($_.Exception.Message, 0, 'Claude (Protected)', 16)
+        [void]$shell.Popup($errorText, 0, 'Claude (Protected)', 16)
     }
-    [Console]::Error.WriteLine($_.Exception.Message)
+    [Console]::Error.WriteLine($errorText)
     exit 1
 }

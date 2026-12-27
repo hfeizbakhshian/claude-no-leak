@@ -255,6 +255,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\claude desktop\setup-
 
 اسکریپت بستهٔ رسمی MSIX را برای x64 یا ARM64 از پراکسی دانلود می‌کند و Windows امضای بسته را هنگام نصب بررسی می‌کند. سپس برای فایل‌های اجرایی همان نسخه در Windows Defender Firewall قانون خروجی می‌گذارد و میانبر **Claude (Protected)** را روی Desktop و در Start می‌سازد. برنامه را با همین میانبر باز کنید تا تنظیم پراکسی، بررسی گارد و پایش کشور خروجی اعمال شود. [راهنمای نصب رسمی Windows](https://support.claude.com/en/articles/12622703-deploy-claude-desktop-for-windows)
 
+میانبر برنامه را با شناسهٔ MSIX در نشست عادی ویندوز باز می‌کند. اگر خواندن قوانین فایروال به مجوز مدیر نیاز داشته باشد، UAC فقط برای بررسی قوانین باز می‌شود. برای به‌روزرسانی میانبر قدیمی، دستور نصب را دوباره اجرا کنید.
+
 پیش‌فرض کشور خروجی `DE` و فاصلهٔ پایش ۱۲۰ ثانیه است. پیش از نصب می‌توانید `CLAUDE_PROXY_PORT`، `CLAUDE_EXPECTED_COUNTRY` و `CLAUDE_COUNTRY_RECHECK_SECONDS` را تنظیم کنید. اگر پراکسی قطع شود یا کشور خروجی دیگر تأیید نشود، لانچر برنامه را می‌بندد.
 
 برای دیدن نتیجهٔ سرویس‌های تشخیص کشور، بدون نصب یا اجرای Claude، فرمان را با `-Mode CheckProxy -Verbose` اجرا کنید. اگر کلید IP-API Pro دارید، متغیر `CLAUDE_IP_API_KEY` را تنظیم کنید تا این سرویس هم به فهرست پشتیبان HTTPS اضافه شود. نسخهٔ رایگان IP-API فقط HTTP دارد. [مستندات IP-API](https://www.ip-api.com/docs/api%3Ajson)
