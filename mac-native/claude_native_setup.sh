@@ -298,15 +298,53 @@ PROXY_URL="http://127.0.0.1:${BRIDGE_PORT}"
 # remote name resolution, so asking the question cannot itself leak a DNS
 # query or expose the real address.
 proxy_exit_country() {
-    local country
-    country="$(curl --silent --max-time 15 \
-        --socks5-hostname "${SOCKS_HOST}:${SOCKS_PORT}" https://ipinfo.io/country | tr -d '[:space:]')" || true
-    if [[ ! "$country" =~ ^[A-Z]{2}$ ]]; then
-        country="$(curl --silent --max-time 15 \
-            --socks5-hostname "${SOCKS_HOST}:${SOCKS_PORT}" https://api.country.is/ |
-            sed -n 's/.*"country"[[:space:]]*:[[:space:]]*"\([A-Z]\{2\}\)".*/\1/p')" || true
-    fi
-    printf '%s' "$country"
+    # Query the proxy's egress through HTTPS only, including the fallback APIs.
+    python3 - "socks5h://${SOCKS_HOST}:${SOCKS_PORT}" <<'COUNTRY_PY'
+import json
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import quote
+
+providers = [
+    ("https://ipinfo.io/country", None),
+    ("https://ipwho.is/?fields=success,country_code", "country_code"),
+    ("https://api.country.is/", "country"),
+    ("https://ipapi.co/country/", None),
+]
+key = os.environ.get("CLAUDE_IP_API_KEY")
+if key:
+    providers.append(("https://pro.ip-api.com/json/?fields=status,countryCode", "countryCode"))
+
+curl = ["curl", "-q", "--noproxy", "", "--proxy", sys.argv[1], "--proto", "=https",
+        "--silent", "--fail", "--connect-timeout", "4", "--max-time", "5"]
+for url, field in providers:
+    config = None
+    if field == "countryCode":
+        config = f'url = "{url}&key={quote(key, safe="")}"\n'
+    arguments = ["--config", "-"] if config else [url]
+    try:
+        response = subprocess.run(curl + arguments, input=config, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  check=True, timeout=7).stdout
+        if field:
+            data = json.loads(response)
+            if not isinstance(data, dict):
+                continue
+            if field == "country_code" and data.get("success") is not True:
+                continue
+            if field == "countryCode" and data.get("status") != "success":
+                continue
+            country = data.get(field)
+        else:
+            country = response.strip()
+        if isinstance(country, str) and re.fullmatch(r"[A-Z]{2}", country):
+            print(country)
+            break
+    except (OSError, ValueError, subprocess.SubprocessError):
+        continue
+COUNTRY_PY
 }
 
 # Fail closed before anything else talks to Anthropic: an undetermined country
@@ -319,7 +357,7 @@ if [[ "$exit_country" != "$EXPECTED_COUNTRY" ]]; then
 fi
 
 # Confirm the tunnel reaches Anthropic before Claude gets a chance to start.
-curl --silent --show-error --max-time 15 \
+curl -q --noproxy '' --silent --show-error --max-time 15 \
     --socks5-hostname "${SOCKS_HOST}:${SOCKS_PORT}" https://api.anthropic.com/ >/dev/null || {
     echo "Error: Anthropic is unreachable through the SOCKS5 proxy." >&2
     exit 1
@@ -372,6 +410,7 @@ esac
     done
 ) &
 WATCHDOG_PID=$!
+unset CLAUDE_IP_API_KEY
 
 set +e
 sandbox-exec -f "$PROFILE" "$REAL_CLAUDE" "$@"

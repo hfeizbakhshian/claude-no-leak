@@ -86,11 +86,20 @@ ALIAS_MARKER_END="# ALIAS_CLAUDE_END"
 sed -i "/$ALIAS_MARKER_START/,/$ALIAS_MARKER_END/d" "$HOME/.bashrc"
 
 echo "✍️ Creating executable Docker wrapper script at $SCRIPT_PATH..."
+entrypoint="$(dirname -- "${BASH_SOURCE[0]}")/entrypoint.sh"
+if [[ -f "$entrypoint" ]]; then
+    install -D -m 755 "$entrypoint" "$HOME/.local/lib/claude-docker/entrypoint.sh"
+fi
 cat <<'WRAPPER' > "$SCRIPT_PATH"
 #!/bin/bash
 set -e
 
 # Run Claude inside the Docker container
+entrypoint="$HOME/.local/lib/claude-docker/entrypoint.sh"
+entrypoint_args=()
+if [[ -x "$entrypoint" ]]; then
+    entrypoint_args=(-v "$entrypoint:/entrypoint.sh:ro")
+fi
 docker run -it --rm \
     --cap-add=NET_ADMIN \
     --add-host=host.docker.internal:host-gateway \
@@ -100,6 +109,8 @@ docker run -it --rm \
     -e CLAUDE_EXPECTED_COUNTRY \
     -e CLAUDE_TIMEZONE \
     -e CLAUDE_COUNTRY_RECHECK_SECONDS \
+    -e CLAUDE_IP_API_KEY \
+    "${entrypoint_args[@]}" \
     -v "$PWD:$PWD" \
     -v "$HOME/.claude:/home/claude-user/.claude" \
     -v "$HOME/.claude.json:/home/claude-user/.claude.json" \

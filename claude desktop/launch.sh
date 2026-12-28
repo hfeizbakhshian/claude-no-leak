@@ -78,14 +78,53 @@ timezone=${CLAUDE_TIMEZONE:-Europe/Berlin}
 proxy_curl=(/usr/bin/curl -q --noproxy '' --proxy "socks5h://127.0.0.1:$port"
     --connect-timeout 5 --max-time 15 --proto '=https' --fail --silent)
 proxy_country() {
-    local result
-    result="$("${proxy_curl[@]}" https://ipinfo.io/country)" || result=
-    result=${result//[[:space:]]/}
-    if [[ ! $result =~ ^[A-Z]{2}$ ]]; then
-        result="$("${proxy_curl[@]}" https://api.country.is/ |
-            /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["country"])' 2>/dev/null)" || result=
-    fi
-    printf '%s' "$result"
+    # Query the proxy's egress through HTTPS only, including the fallback APIs.
+    python3 - "socks5h://127.0.0.1:$port" <<'COUNTRY_PY'
+import json
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import quote
+
+providers = [
+    ("https://ipinfo.io/country", None),
+    ("https://ipwho.is/?fields=success,country_code", "country_code"),
+    ("https://api.country.is/", "country"),
+    ("https://ipapi.co/country/", None),
+]
+key = os.environ.get("CLAUDE_IP_API_KEY")
+if key:
+    providers.append(("https://pro.ip-api.com/json/?fields=status,countryCode", "countryCode"))
+
+curl = ["curl", "-q", "--noproxy", "", "--proxy", sys.argv[1], "--proto", "=https",
+        "--silent", "--fail", "--connect-timeout", "4", "--max-time", "5"]
+for url, field in providers:
+    config = None
+    if field == "countryCode":
+        config = f'url = "{url}&key={quote(key, safe="")}"\n'
+    arguments = ["--config", "-"] if config else [url]
+    try:
+        response = subprocess.run(curl + arguments, input=config, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  check=True, timeout=7).stdout
+        if field:
+            data = json.loads(response)
+            if not isinstance(data, dict):
+                continue
+            if field == "country_code" and data.get("success") is not True:
+                continue
+            if field == "countryCode" and data.get("status") != "success":
+                continue
+            country = data.get(field)
+        else:
+            country = response.strip()
+        if isinstance(country, str) and re.fullmatch(r"[A-Z]{2}", country):
+            print(country)
+            break
+    except (OSError, ValueError, subprocess.SubprocessError):
+        continue
+COUNTRY_PY
 }
 
 exit_country=$(proxy_country)

@@ -14,7 +14,6 @@ TIMEZONE=${CLAUDE_TIMEZONE:-Europe/Berlin}
 ln -snf "/usr/share/zoneinfo/$TIMEZONE" /etc/localtime 2>/dev/null || true
 echo "$TIMEZONE" > /etc/timezone 2>/dev/null || true
 export TZ="$TIMEZONE"
-USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.0.0 Safari/537.36"
 
 # --- 1. Check permissions (requires root) ---
 if ! ip link add dummy0 type dummy >/dev/null 2>&1; then
@@ -49,26 +48,57 @@ if command -v ip6tables >/dev/null 2>&1; then
     ip6tables -P OUTPUT DROP 2>/dev/null || true
 fi
 
-# --- 3. Create proxychains config file (for curl check) ---
-{
-  echo "strict_chain"
-  echo "proxy_dns"
-  echo "[ProxyList]"
-  echo "socks5  $PROXY_IP $PROXY_PORT"
-} > /etc/proxychains.conf
-
 # --- 4. Verify where the proxy leaves the network ---
 # Over HTTPS: on plain HTTP anything along the path could answer with the
 # expected country and walk straight through this check.
 proxy_exit_country() {
-    country=$(proxychains -q -f /etc/proxychains.conf curl -s -A "$USER_AGENT" \
-        --connect-timeout 10 https://ipinfo.io/country 2>/dev/null | tr -d '[:space:]')
-    if ! echo "$country" | grep -qE '^[A-Z]{2}$'; then
-        country=$(proxychains -q -f /etc/proxychains.conf curl -s -A "$USER_AGENT" \
-            --connect-timeout 10 https://api.country.is/ 2>/dev/null |
-            sed -n 's/.*"country"[[:space:]]*:[[:space:]]*"\([A-Z]\{2\}\)".*/\1/p')
-    fi
-    printf '%s' "$country"
+    # Query the proxy's egress through HTTPS only, including the fallback APIs.
+    python3 - "socks5h://${PROXY_IP}:${PROXY_PORT}" <<'COUNTRY_PY'
+import json
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import quote
+
+providers = [
+    ("https://ipinfo.io/country", None),
+    ("https://ipwho.is/?fields=success,country_code", "country_code"),
+    ("https://api.country.is/", "country"),
+    ("https://ipapi.co/country/", None),
+]
+key = os.environ.get("CLAUDE_IP_API_KEY")
+if key:
+    providers.append(("https://pro.ip-api.com/json/?fields=status,countryCode", "countryCode"))
+
+curl = ["curl", "-q", "--noproxy", "", "--proxy", sys.argv[1], "--proto", "=https",
+        "--silent", "--fail", "--connect-timeout", "4", "--max-time", "5"]
+for url, field in providers:
+    config = None
+    if field == "countryCode":
+        config = f'url = "{url}&key={quote(key, safe="")}"\n'
+    arguments = ["--config", "-"] if config else [url]
+    try:
+        response = subprocess.run(curl + arguments, input=config, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  check=True, timeout=7).stdout
+        if field:
+            data = json.loads(response)
+            if not isinstance(data, dict):
+                continue
+            if field == "country_code" and data.get("success") is not True:
+                continue
+            if field == "countryCode" and data.get("status") != "success":
+                continue
+            country = data.get(field)
+        else:
+            country = response.strip()
+        if isinstance(country, str) and re.fullmatch(r"[A-Z]{2}", country):
+            print(country)
+            break
+    except (OSError, ValueError, subprocess.SubprocessError):
+        continue
+COUNTRY_PY
 }
 
 COUNTRY_CODE=$(proxy_exit_country)
@@ -143,5 +173,6 @@ fi
     done
 ) &
 
-# --- 10. Run main command (No proxychains needed for Claude anymore) ---
+# --- 10. Run main command ---
+unset CLAUDE_IP_API_KEY
 exec gosu claude-user "$@"

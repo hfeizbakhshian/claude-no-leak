@@ -168,21 +168,68 @@ if ($blockedProgram -ne $realClaude) {
     exit 1
 }
 
+# Explicit HTTP proxy and TLS for all country providers.
+$curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue
+$proxyCurl = @('-q', '--silent', '--proxy', $proxyUrl, '--proto', '=https',
+    '--proto-redir', '=https', '--connect-timeout', '4')
+
 # Where the proxy leaves the network. Both lookups travel through the proxy, so
 # asking the question cannot expose the real address.
 function Get-ProxyExitCountry {
-    $country = $null
-    try {
-        $country = (Invoke-RestMethod -Proxy $proxyUrl -Uri 'https://ipinfo.io/country' -TimeoutSec 15).ToString().Trim()
+    $sources = @(
+        @{ Name = 'IPinfo'; Url = 'https://ipinfo.io/country'; Field = '' }
+        @{ Name = 'IPWHOIS'; Url = 'https://ipwho.is/?fields=success,country_code'
+            Field = 'country_code'; Status = 'success'; ExpectedStatus = $true }
+        @{ Name = 'Country.is'; Url = 'https://api.country.is/'; Field = 'country' }
+        @{ Name = 'ipapi.co'; Url = 'https://ipapi.co/country/'; Field = '' }
+    )
+    $ipApiKey = $env:CLAUDE_IP_API_KEY
+    if (-not $ipApiKey) {
+        $ipApiKey = [Environment]::GetEnvironmentVariable('CLAUDE_IP_API_KEY', 'User')
     }
-    catch { }
-    if ($country -notmatch '^[A-Z]{2}$') {
-        try {
-            $country = (Invoke-RestMethod -Proxy $proxyUrl -Uri 'https://api.country.is/' -TimeoutSec 15).country
+    if ($ipApiKey) {
+        $sources += @{ Name = 'IP-API Pro'; Url = 'https://pro.ip-api.com/json/?fields=status,countryCode'
+            Field = 'countryCode'; Status = 'status'; ExpectedStatus = 'success'; UseKey = $true }
+    }
+
+    foreach ($source in $sources) {
+        if ($source.ContainsKey('UseKey')) {
+            # Keep the query key out of the curl command line and verbose output.
+            $url = $source.Url + '&key=' + [Uri]::EscapeDataString($ipApiKey)
+            $body = ('url = "{0}"' -f $url) | & $curl @proxyCurl --fail --max-time 5 --config '-'
+        } else {
+            $body = & $curl @proxyCurl --fail --max-time 5 $source.Url
         }
-        catch { }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Verbose "$($source.Name) lookup failed (curl exit code $LASTEXITCODE)."
+            continue
+        }
+
+        $country = ($body -join "`n").Trim()
+        if ($source.Field) {
+            try { $response = ConvertFrom-Json -InputObject $country -ErrorAction Stop }
+            catch {
+                Write-Verbose "$($source.Name) returned invalid JSON."
+                continue
+            }
+            if ($null -eq $response) { continue }
+            $properties = $response.PSObject.Properties
+            if ($source.ContainsKey('Status') -and
+                ($null -eq $properties[$source.Status] -or $properties[$source.Status].Value -cne $source.ExpectedStatus)) {
+                Write-Verbose "$($source.Name) returned an unsuccessful status."
+                continue
+            }
+            if ($null -eq $properties[$source.Field]) { continue }
+            $country = [string]$properties[$source.Field].Value
+        }
+        if ($country -cmatch '^[A-Z]{2}$') {
+            Write-Verbose "$($source.Name) reported $country."
+            return $country
+        }
+        Write-Verbose "$($source.Name) did not return a two-letter country code."
     }
-    return $country
+    return 'unknown'
 }
 
 # Fail closed before anything else talks to Anthropic: an undetermined country
@@ -224,7 +271,12 @@ Remove-Item Env:ALL_PROXY, Env:all_proxy, Env:NO_PROXY, Env:no_proxy -ErrorActio
 # treated as a move, only a valid and different country is.
 $startArguments = @{ FilePath = $realClaude; NoNewWindow = $true; PassThru = $true }
 if ($args.Count -gt 0) { $startArguments['ArgumentList'] = $args }
-$claude = Start-Process @startArguments
+$ipApiKey = $env:CLAUDE_IP_API_KEY
+Remove-Item Env:CLAUDE_IP_API_KEY -ErrorAction SilentlyContinue
+try { $claude = Start-Process @startArguments }
+finally {
+    if ($ipApiKey) { $env:CLAUDE_IP_API_KEY = $ipApiKey }
+}
 
 while (-not $claude.WaitForExit($recheckSeconds * 1000)) {
     $currentCountry = Get-ProxyExitCountry

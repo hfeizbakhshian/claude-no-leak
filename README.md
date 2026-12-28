@@ -34,7 +34,7 @@
 
 ### تست پروکسی
 
-قبل از هر چیز، مطمئن شوید پروکسی کار می‌کند و خروجی‌اش آلمان است:
+قبل از هر چیز، مطمئن شوید پروکسی کار می‌کند و خروجی‌اش آلمان است. اگر IPinfo پاسخ نداد، همان آدرس را در دستور با `https://ipwho.is/?fields=success,country_code` جایگزین کنید:
 
 ```bash
 # لینوکس و مک
@@ -46,7 +46,7 @@ curl --socks5-hostname 127.0.0.1:10808 https://ipinfo.io/country
 curl.exe -x http://127.0.0.1:10808 https://ipinfo.io/country
 ```
 
-باید `DE` چاپ شود. اگر چیز دیگری دیدید، سرور را عوض کنید.
+برای خروجی آلمان، IPinfo مقدار `DE` و IPWHOIS فیلد `country_code` با مقدار `DE` را برمی‌گرداند. لانچرها در صورت خطا یا پاسخ نامعتبر، سرویس HTTPS بعدی را امتحان می‌کنند. با تنظیم `CLAUDE_IP_API_KEY`، سرویس IP-API Pro هم در دسترس است.
 
 ### Xray-core بدون کلاینت گرافیکی (لینوکس / مک)
 
@@ -146,6 +146,8 @@ powershell -ExecutionPolicy Bypass -File .\windows-native\claude_native_setup.ps
 ```bash
 bash docker/claude_startup.sh
 ```
+
+اجرای دوبارهٔ این دستور از مخزن، اسکریپت ورود جدید را برای wrapper نصب می‌کند تا بررسی کشور روی همان ایمیج Docker به‌روز شود.
 
 ---
 
